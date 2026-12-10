@@ -46,6 +46,13 @@ master_database:
   dsn: ""
   max_connections: 5
 
+# Where cached read responses are kept (see servers.<region>.cache_ttls).
+# backend: memory (default, in process) or redis (also shared through Redis by
+# several API processes; needs redis.enabled and writes every cached body there).
+response_cache:
+  backend: "memory"
+  max_memory_mb: 32
+
 apphash_sources: []
 asset_updater_servers: []
 
@@ -75,6 +82,20 @@ servers:
     remote_version_url: ""
     # Omit to inherit the global proxy; set an empty value to force direct access.
     # proxy: "http://proxy.example:7890"
+    # Response cache windows in seconds (fractions allowed) for reads whose
+    # answer does not depend on the bot account. Stored in Redis when redis is
+    # enabled, otherwise in process memory. 0 disables caching for an endpoint;
+    # identical concurrent requests are merged into one game call either way.
+    # Any cached endpoint accepts ?cache=false to skip the cache for one request.
+    # The values below are the defaults; every region accepts the same block.
+    # cache_ttls:
+    #   ranking_top100: 1    # /event/{id}/ranking-top100
+    #   ranking_border: 30   # /event/{id}/ranking-border
+    #   static: 300          # /system, /information
+    #   profile: 5           # /{user_id}/profile, per target user, never stale
+    #   housing_list: 5      # housing competition list (isLottery=false only)
+    #   max_stale: 30        # serve an expired ranking/system entry this long
+    #                        # while it is refreshed in the background
 
   cn:
     enabled: false

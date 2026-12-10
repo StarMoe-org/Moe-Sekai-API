@@ -7,6 +7,44 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
 
+/// Build a `Cookie` request header from every `Set-Cookie` response header:
+/// keep the `name=value` pairs, drop attributes (`Path`, `Expires`, flags...).
+fn extract_request_cookies(headers: &reqwest::header::HeaderMap) -> String {
+    headers
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|segment| {
+            let (name, value) = segment.trim().split_once('=')?;
+            let name = name.trim();
+            if name.is_empty() || is_set_cookie_attribute(name) {
+                return None;
+            }
+            Some(format!("{}={}", name, value.trim()))
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn is_set_cookie_attribute(name: &str) -> bool {
+    [
+        "domain",
+        "path",
+        "expires",
+        "max-age",
+        "samesite",
+        "priority",
+        "version",
+        "comment",
+        "commenturl",
+        "port",
+        "partitioned",
+    ]
+    .iter()
+    .any(|attribute| name.eq_ignore_ascii_case(attribute))
+}
+
 pub struct CookieHelper {
     url: String,
     cookies: Arc<Mutex<String>>,
@@ -38,7 +76,7 @@ impl CookieHelper {
             .map_err(|e| AppError::NetworkError(e.to_string()))?;
 
         let mut last_error = None;
-        for _ in 0..4 {
+        for attempt in 0..4 {
             let result = client
                 .post(&self.url)
                 .header("Accept", "*/*")
@@ -52,8 +90,11 @@ impl CookieHelper {
             match result {
                 Ok(resp) => {
                     if resp.status().is_success() {
-                        if let Some(cookie) = resp.headers().get("set-cookie") {
-                            let cookie_str = cookie.to_str().unwrap_or("").to_string();
+                        // Forward every cookie pair (the service may send several
+                        // Set-Cookie headers, or several pairs in one), without the
+                        // response-only attributes.
+                        let cookie_str = extract_request_cookies(resp.headers());
+                        if !cookie_str.is_empty() {
                             *self.cookies.lock() = cookie_str.clone();
                             return Ok(cookie_str);
                         }
@@ -64,7 +105,9 @@ impl CookieHelper {
                     last_error = Some(AppError::NetworkError(e.to_string()));
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            if attempt < 3 {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
         }
         Err(last_error
             .unwrap_or_else(|| AppError::NetworkError("Failed to fetch cookies".to_string())))
@@ -228,4 +271,43 @@ pub fn compare_version(new_version: &str, current_version: &str) -> Result<bool,
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod cookie_tests {
+    use super::extract_request_cookies;
+    use reqwest::header::{HeaderMap, HeaderValue, SET_COOKIE};
+
+    #[test]
+    fn keeps_every_pair_and_drops_attributes() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            SET_COOKIE,
+            HeaderValue::from_static(
+                "CloudFront-Policy=abc; Path=/; Secure; HttpOnly; Expires=Wed, 21 Oct 2026 07:28:00 GMT",
+            ),
+        );
+        headers.append(
+            SET_COOKIE,
+            HeaderValue::from_static(
+                "CloudFront-Signature=def==; Domain=.example.com; SameSite=None",
+            ),
+        );
+        headers.append(
+            SET_COOKIE,
+            HeaderValue::from_static("CloudFront-Key-Pair-Id=K1; Max-Age=3600; a=b"),
+        );
+        assert_eq!(
+            extract_request_cookies(&headers),
+            "CloudFront-Policy=abc; CloudFront-Signature=def==; CloudFront-Key-Pair-Id=K1; a=b"
+        );
+    }
+
+    #[test]
+    fn empty_or_attribute_only_headers_yield_nothing() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(extract_request_cookies(&headers), "");
+        headers.append(SET_COOKIE, HeaderValue::from_static("Path=/; Secure"));
+        assert_eq!(extract_request_cookies(&headers), "");
+    }
 }

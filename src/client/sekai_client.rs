@@ -41,6 +41,14 @@ pub struct SekaiClient {
     reload_lock: Arc<tokio::sync::Mutex<()>>,
     recovery_started: Arc<AtomicBool>,
     login_status: Arc<RwLock<RegionLoginStatus>>,
+    /// Serializes cookie refreshes triggered by concurrent cookie-expired errors.
+    cookie_lock: tokio::sync::Mutex<()>,
+    /// Pauses relogin recoveries after the game keeps rejecting fresh logins.
+    login_gate: Mutex<LoginGate>,
+    /// `(dataVersion, assetVersion)` last applied from the version file. A file
+    /// re-read only moves the headers when the file itself changed, so it can
+    /// never take back newer versions a login put there.
+    applied_file_versions: Mutex<Option<(String, String)>>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -58,6 +66,66 @@ pub struct RegionHealth {
     pub last_login_ok_at: Option<i64>,
     pub last_login_error: Option<String>,
     pub last_login_error_at: Option<i64>,
+}
+
+/// What a call was sent with, read under the account's api lock. A recovery
+/// compares it with the current state to tell whether another request already
+/// did the work (then a plain retry is enough).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Sent {
+    token: Option<String>,
+    data_version: Option<String>,
+}
+
+const LOGIN_GATE_BASE: Duration = Duration::from_secs(30);
+const LOGIN_GATE_MAX: Duration = Duration::from_secs(300);
+
+/// After a relogin succeeds but the very next call is rejected the same way,
+/// another relogin will not help (stale app version, refused IP, ...). Each
+/// such futile recovery closes the gate for a doubling backoff (30 s .. 5 min);
+/// while it is closed requests fail fast instead of logging in again. Any
+/// successful game call, an account reload or a new app version opens it.
+#[derive(Debug, Default)]
+struct LoginGate {
+    futile_streak: u32,
+    closed_until: Option<std::time::Instant>,
+}
+
+impl LoginGate {
+    fn is_closed(&self, now: std::time::Instant) -> bool {
+        self.closed_until.is_some_and(|until| now < until)
+    }
+
+    fn note_futile(&mut self, now: std::time::Instant) -> Duration {
+        self.futile_streak = self.futile_streak.saturating_add(1);
+        let factor = 1u32 << (self.futile_streak - 1).min(8);
+        let backoff = LOGIN_GATE_BASE.saturating_mul(factor).min(LOGIN_GATE_MAX);
+        self.closed_until = Some(now + backoff);
+        backoff
+    }
+
+    fn reset(&mut self) {
+        self.futile_streak = 0;
+        self.closed_until = None;
+    }
+}
+
+fn error_kind(error: &AppError) -> &'static str {
+    match error {
+        AppError::SessionError => "session",
+        AppError::UpgradeRequired => "upgrade",
+        _ => "other",
+    }
+}
+
+/// Only idempotent requests are retried at the network layer: a timed-out
+/// POST may already have been executed by the game server.
+fn network_attempts(method: &reqwest::Method) -> u32 {
+    if *method == reqwest::Method::GET {
+        2
+    } else {
+        1
+    }
 }
 
 struct RecoveryFlagGuard {
@@ -199,6 +267,9 @@ impl SekaiClient {
             reload_lock: Arc::new(tokio::sync::Mutex::new(())),
             recovery_started: Arc::new(AtomicBool::new(false)),
             login_status: Arc::new(RwLock::new(RegionLoginStatus::default())),
+            cookie_lock: tokio::sync::Mutex::new(()),
+            login_gate: Mutex::new(LoginGate::default()),
+            applied_file_versions: Mutex::new(None),
         };
         Ok(client)
     }
@@ -209,8 +280,19 @@ impl SekaiClient {
             self.region.as_str().to_uppercase()
         );
         if let Some(ref helper) = self.cookie_helper {
-            let cookie = helper.get_cookies(self.proxy.as_deref()).await?;
-            self.headers.lock().insert("Cookie".to_string(), cookie);
+            // A cookie-service outage must not drop the region for the whole
+            // process lifetime: calls refresh cookies on demand when the game
+            // reports them expired.
+            match helper.get_cookies(self.proxy.as_deref()).await {
+                Ok(cookie) => {
+                    self.headers.lock().insert("Cookie".to_string(), cookie);
+                }
+                Err(e) => warn!(
+                    "{} Initial cookie fetch failed, will retry on demand: {}",
+                    self.region.as_str().to_uppercase(),
+                    e
+                ),
+            }
         }
         let version = self.version_helper.load().await?;
         self.update_version_headers(&version);
@@ -307,12 +389,49 @@ impl SekaiClient {
         sessions
     }
 
+    /// Apply a version read from the version file (local or remote).
+    ///
+    /// The app identity is always taken. The data/asset versions are taken only
+    /// when the file's values changed since they were last applied from it and
+    /// the data version does not go backwards: a login supplies newer versions
+    /// than the file (which lags a data update by minutes), and letting a
+    /// re-read take them back makes every following call answer 426.
     fn update_version_headers(&self, version: &VersionInfo) {
+        let file_versions = (version.data_version.clone(), version.asset_version.clone());
+        let mut applied = self.applied_file_versions.lock();
         let mut headers = self.headers.lock();
+        let app_changed = headers.get("X-App-Version") != Some(&version.app_version)
+            || headers.get("X-App-Hash") != Some(&version.app_hash);
         headers.insert("X-App-Version".to_string(), version.app_version.clone());
-        headers.insert("X-Data-Version".to_string(), version.data_version.clone());
-        headers.insert("X-Asset-Version".to_string(), version.asset_version.clone());
         headers.insert("X-App-Hash".to_string(), version.app_hash.clone());
+        if applied.as_ref() != Some(&file_versions) {
+            let current = headers.get("X-Data-Version").cloned().unwrap_or_default();
+            let older = !current.is_empty()
+                && !version.data_version.is_empty()
+                && super::helper::compare_version(&current, &version.data_version).unwrap_or(false);
+            if older {
+                debug!(
+                    "{} Keeping dataVersion {} over older file value {}",
+                    self.region.as_str().to_uppercase(),
+                    current,
+                    version.data_version
+                );
+            } else {
+                headers.insert("X-Data-Version".to_string(), version.data_version.clone());
+                headers.insert("X-Asset-Version".to_string(), version.asset_version.clone());
+            }
+            *applied = Some(file_versions);
+        }
+        drop(headers);
+        drop(applied);
+        if app_changed {
+            // A new app identity is exactly what a stuck 426 waits for.
+            self.login_gate.lock().reset();
+        }
+    }
+
+    fn data_version_header(&self) -> Option<String> {
+        self.headers.lock().get("X-Data-Version").cloned()
     }
 
     fn update_version_headers_from_login(&self, login: &LoginResponse) {
@@ -361,7 +480,7 @@ impl SekaiClient {
                     "{} Remote version fetched: appVersion={}, appHash={}",
                     self.region.as_str().to_uppercase(),
                     version.app_version,
-                    &version.app_hash[..version.app_hash.len().min(16)]
+                    version.app_hash.chars().take(16).collect::<String>()
                 );
                 self.update_version_headers(&version);
                 Ok(())
@@ -406,6 +525,8 @@ impl SekaiClient {
             "{} Reloading accounts...",
             self.region.as_str().to_uppercase()
         );
+        // New or changed accounts deserve a fresh try at logging in.
+        self.login_gate.lock().reset();
 
         let parsed = match self.parse_accounts() {
             Ok(parsed) => parsed,
@@ -755,20 +876,30 @@ impl SekaiClient {
         self.get_session_for_role(DEFAULT_PROXY_ROLE).ok()
     }
 
+    /// Pick an account with `role`, round-robin from the cursor, preferring
+    /// one that is not running a call right now. The game rotates the session
+    /// token on every response, so each account's calls are serialized;
+    /// blind round-robin queues a request behind a busy account while others
+    /// sit idle. Falls back to the first matching (busy) account.
     pub fn get_session_for_role(&self, role: &str) -> Result<Arc<AccountSession>, AppError> {
         let sessions = self.sessions.read();
         if sessions.is_empty() {
             return Err(AppError::NoClientAvailable);
         }
-        let start = self.session_index.fetch_add(1, Ordering::SeqCst);
+        let start = self.session_index.fetch_add(1, Ordering::Relaxed);
+        let mut busy = None;
         for offset in 0..sessions.len() {
-            let idx = (start + offset) % sessions.len();
-            let session = sessions[idx].clone();
-            if session.has_proxy_role(role) {
-                return Ok(session);
+            let session = &sessions[(start + offset) % sessions.len()];
+            if !session.has_proxy_role(role) {
+                continue;
             }
+            if session.is_idle() {
+                return Ok(session.clone());
+            }
+            busy.get_or_insert(session);
         }
-        Err(AppError::NoProxyAccountForRole(role.to_string()))
+        busy.cloned()
+            .ok_or_else(|| AppError::NoProxyAccountForRole(role.to_string()))
     }
 
     fn prepare_request(
@@ -777,18 +908,29 @@ impl SekaiClient {
         method: reqwest::Method,
         url: &str,
     ) -> reqwest::RequestBuilder {
+        let token = session.get_session_token();
+        self.build_request(method, url, token.as_deref())
+    }
+
+    fn build_request(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        token: Option<&str>,
+    ) -> reqwest::RequestBuilder {
         let mut req = self.http_client.request(method, url);
-        let headers = self.headers.lock();
-        for (k, v) in headers.iter() {
-            if k.to_lowercase() != "x-request-id" {
-                req = req.header(k, v);
+        {
+            let headers = self.headers.lock();
+            for (k, v) in headers.iter() {
+                if !k.eq_ignore_ascii_case("x-request-id") {
+                    req = req.header(k, v);
+                }
             }
         }
-        if let Some(ref token) = session.get_session_token() {
+        if let Some(token) = token {
             req = req.header("X-Session-Token", token);
         }
-        req = req.header("X-Request-Id", Uuid::new_v4().to_string());
-        req
+        req.header("X-Request-Id", Uuid::new_v4().to_string())
     }
 
     fn update_session_token(&self, session: &AccountSession, resp: &Response) {
@@ -799,10 +941,84 @@ impl SekaiClient {
                 debug!(
                     "Account #{} session token updated (old: {:?}, new: {}...)",
                     session.user_id(),
-                    old_token.as_deref().map(|s| &s[..s.len().min(40)]),
-                    &token_str[..token_str.len().min(40)]
+                    old_token.map(|s| s.chars().take(40).collect::<String>()),
+                    token_str.chars().take(40).collect::<String>()
                 );
             }
+        }
+    }
+
+    /// Send one call on `session` under its api lock. `body` is the already
+    /// encrypted request body. Returns the response and the token / data
+    /// version it was sent with.
+    async fn send_api(
+        &self,
+        session: &AccountSession,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&[u8]>,
+        params: Option<&HashMap<String, String>>,
+    ) -> Result<(Response, Sent), AppError> {
+        let _lock = session.lock_api().await;
+        let sent = Sent {
+            token: session.get_session_token(),
+            data_version: self.data_version_header(),
+        };
+        let user_id = session.user_id();
+        let url = format!("{}/api{}", self.config.api_url, path).replace("{userId}", &user_id);
+        info!("Account #{} {} {}", user_id, method, path);
+        let max_attempts = network_attempts(&method);
+        let mut last_error = None;
+        for attempt in 1..=max_attempts {
+            let mut req = self.build_request(method.clone(), &url, sent.token.as_deref());
+            if path.contains("/mysekai/") {
+                req = req.header("X-User-Execute-Location", "mysekai");
+            }
+            if let Some(p) = params {
+                req = req.query(p);
+            }
+            if let Some(body) = body {
+                req = req.body(body.to_vec());
+            }
+            match req.send().await {
+                Ok(resp) => {
+                    self.update_session_token(session, &resp);
+                    return Ok((resp, sent));
+                }
+                Err(e) => {
+                    if e.is_timeout() {
+                        warn!(
+                            "Account #{} {} {} timed out (attempt {}/{})",
+                            user_id, method, path, attempt, max_attempts
+                        );
+                    } else {
+                        error!(
+                            "request error (attempt {}/{}): server={}, err={}",
+                            attempt,
+                            max_attempts,
+                            self.region.as_str().to_uppercase(),
+                            e
+                        );
+                    }
+                    last_error = Some(AppError::NetworkError(e.to_string()));
+                }
+            }
+            if attempt < max_attempts {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+        Err(last_error.unwrap_or(AppError::NetworkError(
+            "Request failed after retries".to_string(),
+        )))
+    }
+
+    fn parse_method(method: &str) -> reqwest::Method {
+        match method.to_uppercase().as_str() {
+            "POST" => reqwest::Method::POST,
+            "PUT" => reqwest::Method::PUT,
+            "DELETE" => reqwest::Method::DELETE,
+            "PATCH" => reqwest::Method::PATCH,
+            _ => reqwest::Method::GET,
         }
     }
 
@@ -814,62 +1030,16 @@ impl SekaiClient {
         data: Option<&T>,
         params: Option<&HashMap<String, String>>,
     ) -> Result<Response, AppError> {
-        let _lock = session.lock_api().await;
-        let user_id = session.user_id().to_string();
-        let url = format!("{}/api{}", self.config.api_url, path).replace("{userId}", &user_id);
-        info!("Account #{} {} {}", user_id, method.to_uppercase(), path);
-        let max_retries = 4;
-        let mut last_error = None;
-        for attempt in 1..=max_retries {
-            let method_enum = match method.to_uppercase().as_str() {
-                "GET" => reqwest::Method::GET,
-                "POST" => reqwest::Method::POST,
-                "PUT" => reqwest::Method::PUT,
-                "DELETE" => reqwest::Method::DELETE,
-                "PATCH" => reqwest::Method::PATCH,
-                _ => reqwest::Method::GET,
-            };
-            let mut req = self.prepare_request(session, method_enum, &url);
-            if path.contains("/mysekai/") {
-                req = req.header("X-User-Execute-Location", "mysekai");
-            }
-            if let Some(p) = params {
-                req = req.query(p);
-            }
-            if let Some(body_data) = data {
-                let packed = self.cryptor.pack(body_data)?;
-                req = req.body(packed);
-            }
-            match req.send().await {
-                Ok(resp) => {
-                    self.update_session_token(session, &resp);
-                    return Ok(resp);
-                }
-                Err(e) => {
-                    if e.is_timeout() {
-                        warn!(
-                            "Account #{} request timed out (attempt {}), retrying...",
-                            session.user_id(),
-                            attempt
-                        );
-                    } else {
-                        error!(
-                            "request error (attempt {}): server={}, err={}",
-                            attempt,
-                            self.region.as_str().to_uppercase(),
-                            e
-                        );
-                    }
-                    last_error = Some(AppError::NetworkError(e.to_string()));
-                }
-            }
-            if attempt < max_retries {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        }
-        Err(last_error.unwrap_or(AppError::NetworkError(
-            "Request failed after retries".to_string(),
-        )))
+        let packed = data.map(|d| self.cryptor.pack(d)).transpose()?;
+        self.send_api(
+            session,
+            Self::parse_method(method),
+            path,
+            packed.as_deref(),
+            params,
+        )
+        .await
+        .map(|(resp, _)| resp)
     }
 
     pub async fn get(
@@ -890,59 +1060,15 @@ impl SekaiClient {
         body: Vec<u8>,
         params: Option<&HashMap<String, String>>,
     ) -> Result<Response, AppError> {
-        let _lock = session.lock_api().await;
-        let user_id = session.user_id().to_string();
-        let url = format!("{}/api{}", self.config.api_url, path).replace("{userId}", &user_id);
-        info!("Account #{} {} {}", user_id, method.to_uppercase(), path);
-        let max_retries = 4;
-        let mut last_error = None;
-        for attempt in 1..=max_retries {
-            let method_enum = match method.to_uppercase().as_str() {
-                "GET" => reqwest::Method::GET,
-                "POST" => reqwest::Method::POST,
-                "PUT" => reqwest::Method::PUT,
-                "DELETE" => reqwest::Method::DELETE,
-                "PATCH" => reqwest::Method::PATCH,
-                _ => reqwest::Method::GET,
-            };
-            let mut req = self.prepare_request(session, method_enum, &url);
-            if path.contains("/mysekai/") {
-                req = req.header("X-User-Execute-Location", "mysekai");
-            }
-            if let Some(p) = params {
-                req = req.query(p);
-            }
-            req = req.body(body.clone());
-            match req.send().await {
-                Ok(resp) => {
-                    self.update_session_token(session, &resp);
-                    return Ok(resp);
-                }
-                Err(e) => {
-                    if e.is_timeout() {
-                        warn!(
-                            "Account #{} raw request timed out (attempt {}), retrying...",
-                            session.user_id(),
-                            attempt
-                        );
-                    } else {
-                        error!(
-                            "raw request error (attempt {}): server={}, err={}",
-                            attempt,
-                            self.region.as_str().to_uppercase(),
-                            e
-                        );
-                    }
-                    last_error = Some(AppError::NetworkError(e.to_string()));
-                }
-            }
-            if attempt < max_retries {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        }
-        Err(last_error.unwrap_or(AppError::NetworkError(
-            "Request failed after retries".to_string(),
-        )))
+        self.send_api(
+            session,
+            Self::parse_method(method),
+            path,
+            Some(&body),
+            params,
+        )
+        .await
+        .map(|(resp, _)| resp)
     }
 
     pub async fn post<T: serde::Serialize>(
@@ -1206,7 +1332,9 @@ impl SekaiClient {
         params: Option<&HashMap<String, String>>,
         role: &str,
     ) -> Result<(JsonValue, u16), AppError> {
-        self.call_game_api_with_body_and_role("POST", path, body, params, role)
+        let packed = self.cryptor.pack(body)?;
+        let session = self.get_session_for_role(role)?;
+        self.drive_game_api(&session, reqwest::Method::POST, path, &packed, params)
             .await
     }
 
@@ -1217,132 +1345,301 @@ impl SekaiClient {
         params: Option<&HashMap<String, String>>,
         role: &str,
     ) -> Result<(JsonValue, u16), AppError> {
-        self.call_game_api_with_optional_body_and_role::<()>(method, path, None, params, role)
-            .await
-    }
-
-    async fn call_game_api_with_body_and_role<T: serde::Serialize>(
-        &self,
-        method: &str,
-        path: &str,
-        body: &T,
-        params: Option<&HashMap<String, String>>,
-        role: &str,
-    ) -> Result<(JsonValue, u16), AppError> {
-        self.call_game_api_with_optional_body_and_role(method, path, Some(body), params, role)
-            .await
-    }
-
-    async fn call_game_api_with_optional_body_and_role<T: serde::Serialize>(
-        &self,
-        method: &str,
-        path: &str,
-        body: Option<&T>,
-        params: Option<&HashMap<String, String>>,
-        role: &str,
-    ) -> Result<(JsonValue, u16), AppError> {
+        let method = Self::parse_method(method);
+        // A POST without a body still carries an encrypted empty payload.
+        let packed = if method == reqwest::Method::GET {
+            Vec::new()
+        } else {
+            self.cryptor.pack_bytes_allow_empty(&[])?
+        };
         let session = self.get_session_for_role(role)?;
+        self.drive_game_api(&session, method, path, &packed, params)
+            .await
+    }
+
+    /// Shared driver for game-API calls: send, decode, and recover from an
+    /// expired session (403), a game/data update (426) or expired cookies.
+    ///
+    /// Recoveries are single-flight per account and keyed on what the failed
+    /// call was sent with, so a burst of rejected calls costs one relogin per
+    /// account, not one per request. A request relogins at most once per error
+    /// kind: meeting the same rejection right after its own successful relogin
+    /// means logging in again will not help, so it gives up and closes the
+    /// login gate for a while instead of looping (each loop is a login).
+    async fn drive_game_api(
+        &self,
+        session: &AccountSession,
+        method: reqwest::Method,
+        path: &str,
+        packed: &[u8],
+        params: Option<&HashMap<String, String>>,
+    ) -> Result<(JsonValue, u16), AppError> {
+        let body = (method != reqwest::Method::GET).then_some(packed);
         let max_retries = 4;
-        let mut retry_count = 0;
-        while retry_count < max_retries {
-            let resp = if method.eq_ignore_ascii_case("POST") {
-                if let Some(body) = body {
-                    self.post(&session, path, Some(body), params).await?
-                } else {
-                    self.post_empty_body(&session, path, params).await?
-                }
-            } else {
-                self.call_api::<()>(&session, method, path, None, params)
-                    .await?
-            };
+        let mut recovered: Option<&'static str> = None;
+        for attempt in 1..=max_retries {
+            let (resp, sent) = self
+                .send_api(session, method.clone(), path, body, params)
+                .await?;
             match self.handle_response_value(resp).await {
-                Ok((json_value, upstream_status)) => {
-                    return Ok((json_value, upstream_status));
+                Ok(result) => {
+                    self.login_gate.lock().reset();
+                    return Ok(result);
                 }
-                Err(AppError::SessionError) => {
-                    warn!(
-                        "{} Session expired, re-logging in...",
-                        self.region.as_str().to_uppercase()
-                    );
-                    if let Err(e) = self.login(&session).await {
-                        error!(
-                            "{} Re-login failed: {}",
-                            self.region.as_str().to_uppercase(),
-                            e
-                        );
-                        return Err(AppError::SessionError);
+                Err(e @ (AppError::SessionError | AppError::UpgradeRequired)) => {
+                    let kind = error_kind(&e);
+                    if recovered == Some(kind) {
+                        return Err(self.futile_recovery(session, e));
                     }
-                    retry_count += 1;
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-                Err(AppError::CookieExpired) => {
-                    if self.config.require_cookies {
-                        warn!(
-                            "{} Cookies expired, refreshing...",
-                            self.region.as_str().to_uppercase()
-                        );
-                        self.refresh_cookies().await?;
-                        retry_count += 1;
-                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    let logged_in = if matches!(e, AppError::SessionError) {
+                        self.recover_session(session, &sent).await?
                     } else {
-                        return Err(AppError::CookieExpired);
+                        self.recover_upgrade(session, &sent).await?
+                    };
+                    // Only a relogin this request performed can be futile; a
+                    // retry riding on another request's recovery is not.
+                    if logged_in {
+                        recovered = Some(kind);
                     }
                 }
-                Err(AppError::UpgradeRequired) => {
-                    warn!(
-                        "{} Server upgrade required, refreshing version and re-logging in...",
-                        self.region.as_str().to_uppercase()
-                    );
-                    // First attempt: refresh version from remote and try login
-                    self.refresh_version_from_remote().await?;
-                    match self.login(&session).await {
-                        Ok(login_resp) => {
-                            self.update_version_headers_from_login(&login_resp);
-                        }
-                        Err(AppError::UpgradeRequired) => {
-                            warn!(
-                                "{} Login returned 426, waiting for app version update...",
-                                self.region.as_str().to_uppercase()
-                            );
-                            tokio::time::sleep(Duration::from_secs(10)).await;
-                            self.refresh_version_from_remote().await?;
-                            match self.login(&session).await {
-                                Ok(login_resp) => {
-                                    self.update_version_headers_from_login(&login_resp);
-                                }
-                                Err(e) => {
-                                    error!(
-                                        "{} Re-login after waiting for app update failed: {}",
-                                        self.region.as_str().to_uppercase(),
-                                        e
-                                    );
-                                    return Err(AppError::UpgradeRequired);
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            error!(
-                                "{} Re-login after version refresh failed: {}",
-                                self.region.as_str().to_uppercase(),
-                                e
-                            );
-                            return Err(AppError::UpgradeRequired);
-                        }
-                    }
-                    retry_count += 1;
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-                Err(AppError::UnderMaintenance) => {
-                    return Err(AppError::UnderMaintenance);
-                }
-                Err(e) => {
-                    return Err(e);
-                }
+                Err(AppError::CookieExpired) => self.recover_cookies().await?,
+                Err(e) => return Err(e),
+            }
+            if attempt < max_retries {
+                tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
         Err(AppError::NetworkError(
             "Max retry attempts reached".to_string(),
         ))
+    }
+
+    fn login_gate_closed(&self) -> bool {
+        self.login_gate.lock().is_closed(std::time::Instant::now())
+    }
+
+    fn futile_recovery(&self, session: &AccountSession, error: AppError) -> AppError {
+        let backoff = self
+            .login_gate
+            .lock()
+            .note_futile(std::time::Instant::now());
+        warn!(
+            "{} Account #{} still rejected ({}) right after re-login; pausing re-logins for {:?}",
+            self.region.as_str().to_uppercase(),
+            session.user_id(),
+            error,
+            backoff
+        );
+        error
+    }
+
+    /// Recover from a 403 on a call sent with `sent`. Returns whether this
+    /// call logged in; `false` means another request already replaced the
+    /// token the failed call used, so a plain retry is enough.
+    async fn recover_session(
+        &self,
+        session: &AccountSession,
+        sent: &Sent,
+    ) -> Result<bool, AppError> {
+        let _login_guard = session.lock_login().await;
+        let _api_guard = session.lock_api().await;
+        if session.get_session_token() != sent.token {
+            return Ok(false);
+        }
+        if self.login_gate_closed() {
+            return Err(AppError::SessionError);
+        }
+        warn!(
+            "{} Account #{} session expired, re-logging in...",
+            self.region.as_str().to_uppercase(),
+            session.user_id()
+        );
+        self.login(session).await.map(|_| true).map_err(|e| {
+            error!(
+                "{} Re-login failed: {}",
+                self.region.as_str().to_uppercase(),
+                e
+            );
+            AppError::SessionError
+        })
+    }
+
+    async fn recover_cookies(&self) -> Result<(), AppError> {
+        if !self.config.require_cookies {
+            return Err(AppError::CookieExpired);
+        }
+        let cookie_before = self.headers.lock().get("Cookie").cloned();
+        let _guard = self.cookie_lock.lock().await;
+        if self.headers.lock().get("Cookie").cloned() == cookie_before {
+            warn!(
+                "{} Cookies expired, refreshing...",
+                self.region.as_str().to_uppercase()
+            );
+            self.refresh_cookies().await?;
+        }
+        Ok(())
+    }
+
+    /// Recover from a 426 on a call sent with `sent`. Returns whether this
+    /// call logged in; `false` means the failed call went out with versions
+    /// or a token another request has replaced since, so a plain retry is
+    /// enough. That keeps a data update to about one relogin per account.
+    async fn recover_upgrade(
+        &self,
+        session: &AccountSession,
+        sent: &Sent,
+    ) -> Result<bool, AppError> {
+        let _login_guard = session.lock_login().await;
+        let login = {
+            let _api_guard = session.lock_api().await;
+            if self.data_version_header() != sent.data_version
+                || session.get_session_token() != sent.token
+            {
+                return Ok(false);
+            }
+            if self.login_gate_closed() {
+                return Err(AppError::UpgradeRequired);
+            }
+            warn!(
+                "{} Server upgrade required, refreshing version and re-logging in...",
+                self.region.as_str().to_uppercase()
+            );
+            self.refresh_version_from_remote().await?;
+            self.login(session).await
+        };
+        match login {
+            Ok(login) => self.adopt_login_versions(session, login).await,
+            Err(AppError::UpgradeRequired) => {
+                warn!(
+                    "{} Login returned 426, waiting for app version update...",
+                    self.region.as_str().to_uppercase()
+                );
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                self.refresh_version_from_remote().await?;
+                let login = {
+                    let _api_guard = session.lock_api().await;
+                    self.login(session).await
+                };
+                match login {
+                    Ok(login) => self.adopt_login_versions(session, login).await,
+                    Err(e) => {
+                        error!(
+                            "{} Re-login after waiting for app update failed: {}",
+                            self.region.as_str().to_uppercase(),
+                            e
+                        );
+                        if matches!(e, AppError::UpgradeRequired) {
+                            self.futile_recovery(session, AppError::UpgradeRequired);
+                        }
+                        return Err(AppError::UpgradeRequired);
+                    }
+                }
+            }
+            Err(e) => {
+                error!(
+                    "{} Re-login after version refresh failed: {}",
+                    self.region.as_str().to_uppercase(),
+                    e
+                );
+                return Err(AppError::UpgradeRequired);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Put the data/asset versions of a fresh login into the request headers.
+    /// Nuverse logins since 6.4 no longer carry them; they are read from the
+    /// login metadata endpoint instead. Without this a data update leaves the
+    /// headers stale: 426, relogin, 426 again, on every request.
+    async fn adopt_login_versions(&self, session: &AccountSession, login: LoginResponse) {
+        let complete = !login.data_version.is_empty() && !login.asset_version.is_empty();
+        if self.region.is_cp_server() || complete {
+            self.update_version_headers_from_login(&login);
+            return;
+        }
+        let _api_guard = session.lock_api().await;
+        if let Err(e) = self.fetch_nuverse_version_metadata(session).await {
+            warn!(
+                "{} Could not read versions after re-login: {}",
+                self.region.as_str().to_uppercase(),
+                e
+            );
+        }
+    }
+
+    /// For the master updater: the login's data/asset/CDN versions, read from
+    /// the Nuverse login metadata endpoint when the login itself (6.4+) did not
+    /// carry them.
+    pub async fn resolve_login_version_metadata(
+        &self,
+        session: &AccountSession,
+        login: LoginResponse,
+    ) -> Result<LoginResponse, AppError> {
+        if self.region.is_cp_server()
+            || (!login.data_version.is_empty()
+                && !login.asset_version.is_empty()
+                && login.cdn_version > 0)
+        {
+            return Ok(login);
+        }
+        let _api_guard = session.lock_api().await;
+        self.fetch_nuverse_version_metadata(session).await
+    }
+
+    /// `POST /api/user/{id}/login` on a Nuverse server: returns the data /
+    /// asset / CDN versions that 6.4 moved out of the auth response. Spends
+    /// the session token like any call; the caller holds the api lock.
+    async fn fetch_nuverse_version_metadata(
+        &self,
+        session: &AccountSession,
+    ) -> Result<LoginResponse, AppError> {
+        if self.region.is_cp_server() {
+            return Err(AppError::InvalidServerRegion(
+                self.region.as_str().to_string(),
+            ));
+        }
+        let url = format!(
+            "{}/api/user/{}/login",
+            self.config.api_url,
+            session.user_id()
+        );
+        let mut req = self.http_client.post(&url);
+        {
+            let headers = self.headers.lock();
+            for (key, value) in headers.iter() {
+                if !matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "x-request-id" | "x-data-version" | "x-asset-version"
+                ) {
+                    req = req.header(key, value);
+                }
+            }
+        }
+        if let Some(token) = session.get_session_token() {
+            req = req.header("X-Session-Token", token);
+        }
+        req = req.header("X-Request-Id", Uuid::new_v4().to_string());
+        let empty: HashMap<String, String> = HashMap::new();
+        let resp = req
+            .body(self.cryptor.pack(&empty)?)
+            .send()
+            .await
+            .map_err(|e| AppError::NetworkError(e.to_string()))?;
+        self.update_session_token(session, &resp);
+        let metadata: LoginResponse = self.handle_response(resp).await?;
+        self.update_version_headers_from_login(&metadata);
+        Ok(metadata)
+    }
+
+    /// Log `session` in while holding its login and api locks, so it cannot
+    /// race a call or a recovery on the same account (used by the updater).
+    pub async fn login_exclusive(
+        &self,
+        session: &AccountSession,
+    ) -> Result<LoginResponse, AppError> {
+        let _login_guard = session.lock_login().await;
+        let _api_guard = session.lock_api().await;
+        self.login(session).await
     }
 
     pub async fn get_cp_mysekai_image(&self, path: &str) -> Result<(Vec<u8>, String), AppError> {
@@ -1590,6 +1887,294 @@ mod tests {
             credential: "credential".to_string(),
             proxy_roles: roles.iter().map(|role| (*role).to_string()).collect(),
         })))
+    }
+
+    mod recovery {
+        use super::super::{LoginGate, SekaiClient, LOGIN_GATE_BASE, LOGIN_GATE_MAX};
+        use crate::client::account::{AccountType, SekaiAccountCP};
+        use crate::client::helper::VersionInfo;
+        use crate::client::session::AccountSession;
+        use crate::config::{ServerConfig, ServerRegion};
+        use crate::crypto::SekaiCryptor;
+        use crate::error::AppError;
+        use axum::{
+            body::Body,
+            extract::State,
+            http::{HeaderMap, StatusCode},
+            response::Response,
+            routing::{get, put},
+            Router,
+        };
+        use serde_json::json;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        const KEY: &str = "00112233445566778899aabbccddeeff";
+        const IV: &str = "ffeeddccbbaa99887766554433221100";
+
+        #[derive(Default)]
+        struct Mock {
+            logins: AtomicU32,
+            calls: AtomicU32,
+            /// 0: 403 unless the token is fresh; 1: always 426.
+            mode: u32,
+        }
+
+        fn cryptor() -> SekaiCryptor {
+            SekaiCryptor::from_hex(KEY, IV).unwrap()
+        }
+
+        fn octet(status: StatusCode, body: Vec<u8>) -> Response {
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/octet-stream")
+                .body(Body::from(body))
+                .unwrap()
+        }
+
+        async fn login(State(m): State<Arc<Mock>>) -> Response {
+            let n = m.logins.fetch_add(1, Ordering::SeqCst);
+            octet(
+                StatusCode::OK,
+                cryptor()
+                    .pack(&json!({"sessionToken": format!("fresh-{n}"),
+                                  "dataVersion": "2.0.0.5", "assetVersion": "2.0.0"}))
+                    .unwrap(),
+            )
+        }
+
+        async fn thing(State(m): State<Arc<Mock>>, headers: HeaderMap) -> Response {
+            m.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let fresh = headers
+                .get("x-session-token")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|t| t.starts_with("fresh-"));
+            match m.mode {
+                0 if fresh => octet(
+                    StatusCode::OK,
+                    cryptor().pack(&json!({"ok": true})).unwrap(),
+                ),
+                0 => octet(StatusCode::FORBIDDEN, Vec::new()),
+                _ => octet(StatusCode::UPGRADE_REQUIRED, Vec::new()),
+            }
+        }
+
+        async fn version() -> axum::Json<serde_json::Value> {
+            axum::Json(
+                json!({"appVersion": "9.9.9", "appHash": "h", "dataVersion": "2.0.0.1",
+                              "assetVersion": "2.0.0", "assetHash": "", "cdnVersion": 0}),
+            )
+        }
+
+        async fn start(mode: u32) -> (String, Arc<Mock>) {
+            let mock = Arc::new(Mock {
+                mode,
+                ..Default::default()
+            });
+            let app = Router::new()
+                .route("/api/user/{id}/auth", put(login))
+                .route("/api/user/{id}/thing", get(thing).post(thing))
+                .route("/version", get(version))
+                .with_state(mock.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            (url, mock)
+        }
+
+        async fn client(url: &str) -> (SekaiClient, std::path::PathBuf) {
+            let dir = std::env::temp_dir().join(format!(
+                "moe-client-test-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let version_path = dir.join("v.json");
+            std::fs::write(
+                &version_path,
+                serde_json::to_vec(&json!({"appVersion": "9.9.9", "appHash": "h",
+                    "dataVersion": "2.0.0.1", "assetVersion": "2.0.0"}))
+                .unwrap(),
+            )
+            .unwrap();
+            let yaml = format!(
+                "enabled: true\napi_url: \"{url}\"\naes_key_hex: \"{KEY}\"\naes_iv_hex: \"{IV}\"\n\
+                 version_path: \"{}\"\nremote_version_url: \"{url}/version\"\n",
+                version_path.display()
+            );
+            let config: ServerConfig = serde_yaml::from_str(&yaml).unwrap();
+            let client = SekaiClient::new(ServerRegion::Jp, config, None, None)
+                .await
+                .unwrap();
+            client.refresh_version().await.unwrap();
+            (client, dir)
+        }
+
+        fn session(id: &str, token: &str) -> Arc<AccountSession> {
+            let s = Arc::new(AccountSession::new(AccountType::CP(SekaiAccountCP {
+                user_id: id.to_string(),
+                device_id: String::new(),
+                credential: "c".to_string(),
+                proxy_roles: vec![],
+            })));
+            s.set_session_token(Some(token.to_string()));
+            s
+        }
+
+        #[tokio::test]
+        async fn concurrent_expired_sessions_relogin_once() {
+            let (url, mock) = start(0).await;
+            let (client, dir) = client(&url).await;
+            let client = Arc::new(client);
+            client.sessions.write().push(session("1", "stale"));
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let c = client.clone();
+                handles.push(tokio::spawn(async move {
+                    c.get_game_api("/user/{userId}/thing", None).await
+                }));
+            }
+            for h in handles {
+                let (body, status) = h.await.unwrap().unwrap();
+                assert_eq!(status, 200);
+                assert_eq!(body, json!({"ok": true}));
+            }
+            assert_eq!(
+                mock.logins.load(Ordering::SeqCst),
+                1,
+                "one relogin for the burst"
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[tokio::test]
+        async fn futile_upgrade_recovery_closes_the_login_gate() {
+            let (url, mock) = start(1).await;
+            let (client, dir) = client(&url).await;
+            client.sessions.write().push(session("1", "fresh-x"));
+            let first = client.get_game_api("/user/{userId}/thing", None).await;
+            assert!(matches!(first, Err(AppError::UpgradeRequired)));
+            assert_eq!(mock.logins.load(Ordering::SeqCst), 1);
+            // The version from the login is kept, not reverted by the file.
+            assert_eq!(client.data_version_header().as_deref(), Some("2.0.0.5"));
+            assert!(client.login_gate_closed());
+
+            let second = client.get_game_api("/user/{userId}/thing", None).await;
+            assert!(matches!(second, Err(AppError::UpgradeRequired)));
+            assert_eq!(
+                mock.logins.load(Ordering::SeqCst),
+                1,
+                "a closed gate makes requests fail fast without logging in"
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[tokio::test]
+        async fn only_get_is_retried_on_network_errors() {
+            // A listener that accepts and immediately drops every connection.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let accepted = Arc::new(AtomicU32::new(0));
+            {
+                let accepted = accepted.clone();
+                std::thread::spawn(move || {
+                    for stream in listener.incoming() {
+                        accepted.fetch_add(1, Ordering::SeqCst);
+                        drop(stream);
+                    }
+                });
+            }
+            let (client, dir) = client(&url).await;
+            let s = session("1", "fresh-x");
+            let post = client
+                .call_api(
+                    &s,
+                    "POST",
+                    "/user/{userId}/thing",
+                    Some(&json!({"a": 1})),
+                    None,
+                )
+                .await;
+            assert!(matches!(post, Err(AppError::NetworkError(_))));
+            assert_eq!(accepted.load(Ordering::SeqCst), 1, "POST is sent once");
+            let get = client.get(&s, "/user/{userId}/thing", None).await;
+            assert!(matches!(get, Err(AppError::NetworkError(_))));
+            assert_eq!(accepted.load(Ordering::SeqCst), 3, "GET is retried once");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[tokio::test]
+        async fn version_file_rereads_never_take_back_login_versions() {
+            let (client, dir) = client("http://127.0.0.1:1").await;
+            let file = |data: &str| VersionInfo {
+                app_version: "9.9.9".into(),
+                app_hash: "h".into(),
+                data_version: data.into(),
+                asset_version: "2.0.0".into(),
+                ..Default::default()
+            };
+            assert_eq!(client.data_version_header().as_deref(), Some("2.0.0.1"));
+            client.update_version_headers_from_login(&super::super::LoginResponse {
+                session_token: String::new(),
+                data_version: "2.0.0.5".into(),
+                asset_version: "2.0.1".into(),
+                asset_hash: String::new(),
+                suite_master_split_path: vec![],
+                cdn_version: 0,
+                user_registration: None,
+            });
+            client.update_version_headers(&file("2.0.0.1"));
+            assert_eq!(
+                client.data_version_header().as_deref(),
+                Some("2.0.0.5"),
+                "same file"
+            );
+            client.update_version_headers(&file("2.0.0.3"));
+            assert_eq!(
+                client.data_version_header().as_deref(),
+                Some("2.0.0.5"),
+                "older file"
+            );
+            client.update_version_headers(&file("2.0.0.9"));
+            assert_eq!(
+                client.data_version_header().as_deref(),
+                Some("2.0.0.9"),
+                "newer file"
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[tokio::test]
+        async fn session_selection_prefers_idle_accounts() {
+            let (client, dir) = client("http://127.0.0.1:1").await;
+            let busy = session("1", "t");
+            let idle = session("2", "t");
+            client.sessions.write().extend([busy.clone(), idle.clone()]);
+            let _held = busy.lock_api().await;
+            for _ in 0..6 {
+                assert_eq!(client.get_session().unwrap().user_id(), "2");
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn login_gate_backoff_doubles_and_caps() {
+            let mut gate = LoginGate::default();
+            let now = Instant::now();
+            assert!(!gate.is_closed(now));
+            assert_eq!(gate.note_futile(now), LOGIN_GATE_BASE);
+            assert!(gate.is_closed(now));
+            assert!(!gate.is_closed(now + LOGIN_GATE_BASE));
+            assert_eq!(gate.note_futile(now), LOGIN_GATE_BASE * 2);
+            for _ in 0..20 {
+                gate.note_futile(now);
+            }
+            assert_eq!(gate.note_futile(now), LOGIN_GATE_MAX);
+            gate.reset();
+            assert!(!gate.is_closed(now));
+        }
     }
 
     #[test]

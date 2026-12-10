@@ -8,7 +8,13 @@ use super::account::{AccountType, SekaiAccount};
 pub struct AccountSession {
     pub account: Arc<Mutex<AccountType>>,
     pub session_token: Arc<Mutex<Option<String>>>,
+    /// Serializes calls on this account: the game rotates the session token
+    /// on every response, so two calls cannot share one token.
     api_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes re-logins of this account, so concurrent requests that all
+    /// see an expired token log in once instead of each on its own. Taken
+    /// before `api_lock` wherever both are held.
+    login_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AccountSession {
@@ -17,6 +23,7 @@ impl AccountSession {
             account: Arc::new(Mutex::new(account)),
             session_token: Arc::new(Mutex::new(None)),
             api_lock: Arc::new(tokio::sync::Mutex::new(())),
+            login_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -34,6 +41,16 @@ impl AccountSession {
 
     pub async fn lock_api(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.api_lock.lock().await
+    }
+
+    pub async fn lock_login(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.login_lock.lock().await
+    }
+
+    /// Whether no call is running on this account right now. Only a hint for
+    /// account selection (the real lock is taken later).
+    pub fn is_idle(&self) -> bool {
+        self.api_lock.try_lock().is_ok()
     }
 
     pub fn get_session_token(&self) -> Option<String> {

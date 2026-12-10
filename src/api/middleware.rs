@@ -15,6 +15,10 @@ use crate::db::entity::{sekai_user, sekai_user_server};
 use crate::error::ApiErrorResponse;
 use crate::AppState;
 
+/// How long a successful auth check is reused from Redis. Short so that
+/// revoking access (deleting the user or server row) takes effect quickly.
+const AUTH_CACHE_TTL_SECS: u64 = 300;
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Claims {
     pub uid: String,
@@ -128,9 +132,13 @@ pub async fn auth_middleware(
                         let cache_key =
                             format!("moe_sekai_api:{}:{}:{}", user.id, claims.credential, server);
                         let mut conn: redis::aio::ConnectionManager = redis.clone();
-                        let _: Result<(), _> =
-                            redis::AsyncCommands::set_ex(&mut conn, &cache_key, "1", 43200u64)
-                                .await;
+                        let _: Result<(), _> = redis::AsyncCommands::set_ex(
+                            &mut conn,
+                            &cache_key,
+                            "1",
+                            AUTH_CACHE_TTL_SECS,
+                        )
+                        .await;
                     }
                     req.extensions_mut().insert(Some(AuthUser {
                         id: claims.uid,
@@ -165,7 +173,7 @@ fn extract_server_from_path(path: &str) -> String {
         Some(part) => part,
         None => return String::new(),
     };
-    let server = if first.eq_ignore_ascii_case("api") {
+    let server = if first.eq_ignore_ascii_case("api") || first.eq_ignore_ascii_case("image") {
         parts.next().unwrap_or_default()
     } else {
         first
@@ -197,6 +205,11 @@ mod tests {
     #[test]
     fn extract_server_falls_back_to_first_segment_without_api_prefix() {
         assert_eq!(extract_server_from_path("/jp/system"), "jp");
+    }
+
+    #[test]
+    fn extract_server_reads_image_routes() {
+        assert_eq!(extract_server_from_path("/image/TW/mysekai/1/2"), "tw");
     }
 
     #[test]
