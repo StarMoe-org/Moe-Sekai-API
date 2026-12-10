@@ -14,6 +14,11 @@ use moe_sekai_api::updater;
 
 use moe_sekai_api::AppState;
 
+// musl's allocator (Alpine image) roughly doubles the cost of the
+// allocation-heavy msgpack -> JSON decode on every proxied response.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 struct LocalTimer;
 
 impl tracing_subscriber::fmt::time::FormatTime for LocalTimer {
@@ -85,9 +90,7 @@ async fn main() -> anyhow::Result<()> {
     .expect("Invalid address");
     info!("Moe Sekai API listening on {}", addr);
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    moe_sekai_api::server::serve(listener, app, shutdown_signal()).await;
     info!("Server shutdown complete");
     Ok(())
 }
@@ -164,6 +167,24 @@ async fn init_app_state(config: Config) -> anyhow::Result<AppState> {
     } else {
         Some(config.backend.sekai_user_jwt_signing_key.clone())
     };
+    let cache_config = &config.response_cache;
+    let cache_redis = match cache_config.backend {
+        moe_sekai_api::config::ResponseCacheBackend::Redis if redis.is_none() => {
+            warn!("response_cache.backend is redis but Redis is disabled; using memory only");
+            None
+        }
+        moe_sekai_api::config::ResponseCacheBackend::Redis => redis.clone(),
+        moe_sekai_api::config::ResponseCacheBackend::Memory => None,
+    };
+    let response_cache = Arc::new(moe_sekai_api::cache::ResponseCache::new(
+        cache_redis,
+        cache_config.max_memory_mb.saturating_mul(1024 * 1024),
+    ));
+    info!(
+        "Response cache: {} ({} MiB in process)",
+        response_cache.backend(),
+        cache_config.max_memory_mb
+    );
     Ok(AppState {
         config,
         clients,
@@ -171,6 +192,8 @@ async fn init_app_state(config: Config) -> anyhow::Result<AppState> {
         master_db,
         redis,
         jwt_secret,
+        coalescer: Arc::new(moe_sekai_api::cache::RequestCoalescer::default()),
+        response_cache,
     })
 }
 

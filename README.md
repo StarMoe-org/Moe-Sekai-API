@@ -123,6 +123,43 @@ servers:
     proxy: "http://moe-upstream-proxy:7890"
 ```
 
+### 响应缓存与请求合并
+
+以下只读接口的返回与使用哪个游戏账号无关，会经过响应缓存：
+
+| 接口 | 默认缓存窗口 | 过期后可返回旧值 |
+|---|---|---|
+| `/api/{server}/event/{event_id}/ranking-top100` | 1 秒 | 30 秒 |
+| `/api/{server}/event/{event_id}/ranking-border` | 30 秒 | 30 秒 |
+| `/api/{server}/system`、`/api/{server}/information` | 300 秒 | 30 秒 |
+| `/api/{server}/{user_id}/profile`（按目标用户） | 5 秒 | 否 |
+| `/api/{server}/user/mysekai/housing-competition/{housing_id}/list`（仅 `isLottery=false`） | 5 秒 | 否 |
+
+- 缓存默认存放在进程内存中，上限由 `response_cache.max_memory_mb` 控制（默认 32 MiB）。多个 API 进程需要共享缓存时，可以设置 `response_cache.backend: redis`（需同时启用 `redis`），此时内存仍作为一级缓存。
+- 缓存过期但仍在"可返回旧值"窗口内时，立即返回旧值并在后台刷新。
+- 同一时刻的相同请求只会向游戏服务器发起一次调用，结果（包括错误）由所有等待者共享。
+- 请求带上 `?cache=false` 可以跳过缓存读取，直接向游戏服务器取最新数据。
+- 每个区服可以用 `servers.<region>.cache_ttls` 调整窗口，设为 `0` 即关闭该接口的缓存，见示例配置。
+
+### 图片路由鉴权
+
+`/image/{server}/mysekai/{param1}/{param2}` 需要携带 `x-moe-sekai-token`。它的 Nuverse 分支接受可猜测的数字参数，并使用 mysekai 账号调用游戏接口，因此不能匿名访问。`/image/{server}/mysekai-housing/...` 仍为公开路由。
+
+### 性能基准
+
+仓库内置了基准工具 `bench_proxy`：
+
+```bash
+cargo build --release --bin moe-sekai-api --bin bench_proxy
+# 离线分段 CPU 基准：解密 + msgpack 解码、JSON 序列化
+./target/release/bench_proxy stages 400
+# 端到端基准：内置 mock 游戏服务器（模拟上游延迟），自动生成配置、账号和 sqlite 鉴权库，
+# 拉起被测服务并压测。需要 127.0.0.1:6390 上有一个 Redis（会被 FLUSHALL）。
+./target/release/bench_proxy e2e ./target/release/moe-sekai-api result.json
+```
+
+可用环境变量：`BENCH_DURATION_SECS`、`BENCH_CONCURRENCY`、`BENCH_UPSTREAM_LATENCY_MS`、`BENCH_ACCOUNTS`、`BENCH_REDIS_PORT`、`BENCH_EXTRA_CONFIG`。
+
 ## 目录建议
 
 建议将运行时数据与源码分离。一个常见布局如下：

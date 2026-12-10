@@ -1,4 +1,5 @@
 pub mod api;
+pub mod cache;
 pub mod client;
 pub mod config;
 pub mod crypto;
@@ -6,6 +7,7 @@ pub mod db;
 pub mod error;
 pub mod ingest_engine;
 pub mod models;
+pub mod server;
 pub mod updater;
 pub mod utils;
 
@@ -22,4 +24,9 @@ pub struct AppState {
     pub master_db: Option<DatabaseConnection>,
     pub redis: Option<redis::aio::ConnectionManager>,
     pub jwt_secret: Option<String>,
+    /// Single-flight slots for the cached read endpoints.
+    pub coalescer: Arc<crate::cache::RequestCoalescer>,
+    /// Response cache for the cached read endpoints (Redis when configured,
+    /// otherwise in-process).
+    pub response_cache: Arc<crate::cache::ResponseCache>,
 }

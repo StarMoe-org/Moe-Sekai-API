@@ -99,7 +99,7 @@ impl MasterUpdater {
                 return;
             }
         };
-        let login_response = match self.client.login(&session).await {
+        let login_response = match self.client.login_exclusive(&session).await {
             Ok(r) => r,
             Err(crate::error::AppError::UpgradeRequired) => {
                 warn!(
@@ -114,7 +114,7 @@ impl MasterUpdater {
                     );
                     return;
                 }
-                match self.client.login(&session).await {
+                match self.client.login_exclusive(&session).await {
                     Ok(r) => r,
                     Err(e) => {
                         error!(
@@ -129,6 +129,22 @@ impl MasterUpdater {
             Err(e) => {
                 error!(
                     "{} Failed to login: {}",
+                    self.region.as_str().to_uppercase(),
+                    e
+                );
+                return;
+            }
+        };
+        // Nuverse 6.4+ logins no longer carry data/asset/CDN versions.
+        let login_response = match self
+            .client
+            .resolve_login_version_metadata(&session, login_response)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                error!(
+                    "{} Failed to read login version metadata: {}",
                     self.region.as_str().to_uppercase(),
                     e
                 );

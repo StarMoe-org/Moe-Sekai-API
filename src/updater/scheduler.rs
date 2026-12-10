@@ -8,7 +8,10 @@ use super::master::MasterUpdater;
 use crate::client::SekaiClient;
 use crate::config::{Config, ServerRegion};
 
-const DEFAULT_COOKIE_REFRESH_CRON: &str = "0 0 */20 * * *";
+/// 01:30, 09:30 and 17:30 (scheduler time zone, UTC): every 8 hours, off the
+/// full hour. The previous `0 0 */20 * * *` fired at 00:00 and 20:00, i.e. a
+/// 20 h gap followed by a 4 h one.
+const DEFAULT_COOKIE_REFRESH_CRON: &str = "0 30 1,9,17 * * *";
 
 pub async fn start_scheduler(
     clients: &std::collections::HashMap<ServerRegion, Arc<SekaiClient>>,
@@ -142,4 +145,15 @@ pub async fn start_scheduler(
     sched.start().await?;
     info!("Scheduler started");
     Ok(sched)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DEFAULT_COOKIE_REFRESH_CRON;
+
+    #[test]
+    fn cookie_refresh_cron_parses() {
+        tokio_cron_scheduler::Job::new(DEFAULT_COOKIE_REFRESH_CRON, |_, _| {})
+            .expect("cookie refresh cron must be valid");
+    }
 }

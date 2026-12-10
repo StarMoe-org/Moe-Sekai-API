@@ -69,9 +69,7 @@ pub async fn health_check(State(state): State<Arc<MainAppState>>) -> Json<Health
     })
 }
 
-pub async fn health_regions(
-    State(state): State<Arc<MainAppState>>,
-) -> Json<RegionsHealthResponse> {
+pub async fn health_regions(State(state): State<Arc<MainAppState>>) -> Json<RegionsHealthResponse> {
     Json(RegionsHealthResponse {
         status: "ok",
         regions: build_regions_health(&state),
@@ -85,13 +83,23 @@ pub fn create_router(state: Arc<MainAppState>) -> Router {
         .route("/health", get(health_check))
         .route("/health/regions", get(health_regions))
         .route(
-            "/image/{server}/mysekai/{param1}/{param2}",
-            get(image::get_mysekai_image),
-        )
-        .route(
             "/image/{server}/mysekai-housing/{hash1}/{hash2}",
             get(image::get_mysekai_housing_thumbnail),
         );
+
+    // The mysekai image route is authenticated: unlike the housing thumbnail
+    // (CP only, addressed by unguessable 64-hex/uuid hashes), its Nuverse
+    // branch takes a guessable numeric user_id/index and makes a game API call
+    // with a mysekai bot account, so it must not be reachable anonymously.
+    let authed_image_routes = Router::new()
+        .route(
+            "/image/{server}/mysekai/{param1}/{param2}",
+            get(image::get_mysekai_image),
+        )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ));
 
     let api_routes = Router::new()
         .route("/{server}/{user_id}/profile", get(apis::get_user_profile))
@@ -140,6 +148,7 @@ pub fn create_router(state: Arc<MainAppState>) -> Router {
 
     Router::new()
         .merge(public_routes)
+        .merge(authed_image_routes)
         .nest("/api", api_routes)
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -174,6 +183,7 @@ mod tests {
             remote_version_url: String::new(),
             proxy: proxy.map(str::to_string),
             login_protocol: LoginProtocol::V1,
+            cache_ttls: Default::default(),
         }
     }
 
@@ -212,6 +222,7 @@ mod tests {
             apphash_sources: Vec::new(),
             asset_updater_servers: Vec::new(),
             servers,
+            response_cache: Default::default(),
         };
 
         let state = crate::AppState {
@@ -221,6 +232,11 @@ mod tests {
             master_db: None,
             redis: None,
             jwt_secret: None,
+            coalescer: Default::default(),
+            response_cache: std::sync::Arc::new(crate::cache::ResponseCache::new(
+                None,
+                crate::cache::DEFAULT_MAX_MEMORY_BYTES,
+            )),
         };
 
         let health = build_regions_health(&state);

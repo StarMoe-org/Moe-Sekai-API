@@ -181,6 +181,74 @@ pub struct ServerConfig {
     /// moved to the 6.4.0 protocol.
     #[serde(default)]
     pub login_protocol: LoginProtocol,
+    /// Response cache windows of the cached read endpoints.
+    #[serde(default)]
+    pub cache_ttls: CacheTtlConfig,
+}
+
+/// Response cache windows (seconds, fractions allowed) for read endpoints whose
+/// answer does not depend on the account that fetched it. Entries are shared by
+/// every caller. 0 turns caching off for that endpoint; concurrent identical
+/// requests are still merged into one upstream call.
+///
+/// A pollers' tip: a window equal to the poll interval makes alternate polls
+/// read the same data; use about half the interval instead.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CacheTtlConfig {
+    /// `/event/{id}/ranking-top100`.
+    #[serde(default = "default_ranking_top100_ttl")]
+    pub ranking_top100: f64,
+    /// `/event/{id}/ranking-border`.
+    #[serde(default = "default_ranking_border_ttl")]
+    pub ranking_border: f64,
+    /// `/system` and `/information`.
+    #[serde(rename = "static", default = "default_static_ttl")]
+    pub static_endpoints: f64,
+    /// `/{user_id}/profile`, per target user. Never served stale.
+    #[serde(default = "default_per_target_ttl")]
+    pub profile: f64,
+    /// MySekai housing competition list with `isLottery=false` (a lottery
+    /// draw is never cached). Never served stale.
+    #[serde(default = "default_per_target_ttl")]
+    pub housing_list: f64,
+    /// How long past its window a ranking/system/information entry may still
+    /// be served while it is refreshed in the background. Also bounds how long
+    /// an unreachable game server is masked. 0 disables stale serving.
+    #[serde(default = "default_max_stale")]
+    pub max_stale: f64,
+}
+
+fn default_ranking_top100_ttl() -> f64 {
+    1.0
+}
+
+fn default_ranking_border_ttl() -> f64 {
+    30.0
+}
+
+fn default_static_ttl() -> f64 {
+    300.0
+}
+
+fn default_per_target_ttl() -> f64 {
+    5.0
+}
+
+fn default_max_stale() -> f64 {
+    30.0
+}
+
+impl Default for CacheTtlConfig {
+    fn default() -> Self {
+        Self {
+            ranking_top100: default_ranking_top100_ttl(),
+            ranking_border: default_ranking_border_ttl(),
+            static_endpoints: default_static_ttl(),
+            profile: default_per_target_ttl(),
+            housing_list: default_per_target_ttl(),
+            max_stale: default_max_stale(),
+        }
+    }
 }
 
 impl ServerConfig {
@@ -238,6 +306,45 @@ pub struct Config {
     pub asset_updater_servers: Vec<AssetUpdaterInfo>,
     #[serde(default)]
     pub servers: HashMap<ServerRegion, ServerConfig>,
+    #[serde(default)]
+    pub response_cache: ResponseCacheConfig,
+}
+
+/// Where cached read responses live (windows are per region, `cache_ttls`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct ResponseCacheConfig {
+    /// `memory` (default): in-process only. `redis`: also stored in Redis so
+    /// several API processes share entries (requires `redis.enabled`); every
+    /// cached body is then written to Redis too.
+    #[serde(default = "default_response_cache_backend")]
+    pub backend: ResponseCacheBackend,
+    /// Budget of the in-process tier, in MiB of cached JSON.
+    #[serde(default = "default_response_cache_memory_mb")]
+    pub max_memory_mb: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResponseCacheBackend {
+    Memory,
+    Redis,
+}
+
+fn default_response_cache_backend() -> ResponseCacheBackend {
+    ResponseCacheBackend::Memory
+}
+
+fn default_response_cache_memory_mb() -> usize {
+    32
+}
+
+impl Default for ResponseCacheConfig {
+    fn default() -> Self {
+        Self {
+            backend: default_response_cache_backend(),
+            max_memory_mb: default_response_cache_memory_mb(),
+        }
+    }
 }
 
 impl Default for RedisConfig {
@@ -281,8 +388,9 @@ impl Config {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let file = File::open(path)
-            .map_err(|e| anyhow::anyhow!("Failed to open config file '{}': {}", path.display(), e))?;
+        let file = File::open(path).map_err(|e| {
+            anyhow::anyhow!("Failed to open config file '{}': {}", path.display(), e)
+        })?;
         let reader = BufReader::new(file);
         let mut root: serde_yaml::Value = serde_yaml::from_reader(reader)
             .map_err(|e| anyhow::anyhow!("Failed to parse config '{}': {}", path.display(), e))?;
@@ -405,7 +513,8 @@ fn merge_servers_dir(root: &mut serde_yaml::Value, servers_dir: &Path) -> anyhow
         .as_mapping_mut()
         .ok_or_else(|| anyhow::anyhow!("Root config must be a YAML mapping"))?;
     let servers_key = serde_yaml::Value::String("servers".to_string());
-    if !root_map.contains_key(&servers_key) || root_map.get(&servers_key).is_some_and(|v| v.is_null())
+    if !root_map.contains_key(&servers_key)
+        || root_map.get(&servers_key).is_some_and(|v| v.is_null())
     {
         root_map.insert(
             servers_key.clone(),
@@ -425,8 +534,8 @@ fn merge_servers_dir(root: &mut serde_yaml::Value, servers_dir: &Path) -> anyhow
                 e
             )
         })?;
-        let mut overlay: serde_yaml::Value =
-            serde_yaml::from_reader(BufReader::new(file)).map_err(|e| {
+        let mut overlay: serde_yaml::Value = serde_yaml::from_reader(BufReader::new(file))
+            .map_err(|e| {
                 anyhow::anyhow!(
                     "Failed to parse server config '{}': {}",
                     file_path.display(),
@@ -448,7 +557,10 @@ fn merge_servers_dir(root: &mut serde_yaml::Value, servers_dir: &Path) -> anyhow
             None => {
                 // Ensure newly added region keeps any nested mappings cleanly.
                 let mut empty = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
-                merge_yaml_value(&mut empty, std::mem::replace(&mut overlay, serde_yaml::Value::Null));
+                merge_yaml_value(
+                    &mut empty,
+                    std::mem::replace(&mut overlay, serde_yaml::Value::Null),
+                );
                 servers_map.insert(region_key, empty);
             }
         }
@@ -607,6 +719,19 @@ mod tests {
     }
 
     #[test]
+    fn cache_ttls_default_and_partial_override() {
+        let cfg: super::ServerConfig = serde_yaml::from_str("enabled: true").unwrap();
+        assert_eq!(cfg.cache_ttls.ranking_top100, 1.0);
+        assert_eq!(cfg.cache_ttls.static_endpoints, 300.0);
+        let cfg: super::ServerConfig =
+            serde_yaml::from_str("cache_ttls:\n  ranking_top100: 0.5\n  static: 0\n").unwrap();
+        assert_eq!(cfg.cache_ttls.ranking_top100, 0.5);
+        assert_eq!(cfg.cache_ttls.static_endpoints, 0.0);
+        assert_eq!(cfg.cache_ttls.ranking_border, 30.0);
+        assert_eq!(cfg.cache_ttls.max_stale, 30.0);
+    }
+
+    #[test]
     fn explicit_empty_server_proxy_disables_global_proxy() {
         assert_eq!(resolve_proxy_value(Some("  "), "http://global:7890"), None);
     }
@@ -661,8 +786,14 @@ proxy: ""
         assert!(cn.enabled);
         assert_eq!(cn.login_protocol, LoginProtocol::V2);
         assert_eq!(cn.api_url, "https://cn.example.com");
-        assert_eq!(cn.headers.get("Host").map(String::as_str), Some("cn.example.com"));
-        assert_eq!(cn.headers.get("X-Platform").map(String::as_str), Some("Android"));
+        assert_eq!(
+            cn.headers.get("Host").map(String::as_str),
+            Some("cn.example.com")
+        );
+        assert_eq!(
+            cn.headers.get("X-Platform").map(String::as_str),
+            Some("Android")
+        );
         assert_eq!(
             cn.resolve_proxy(&cfg.proxy).as_deref(),
             Some("http://vpngate-cn:8888")
