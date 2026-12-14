@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -8,6 +9,9 @@ use super::account::{AccountType, SekaiAccount};
 pub struct AccountSession {
     pub account: Arc<Mutex<AccountType>>,
     pub session_token: Arc<Mutex<Option<String>>>,
+    // Error responses can rotate the token too. Only a completed login counts
+    // when deciding whether a concurrent request already recovered.
+    login_generation: Arc<AtomicU64>,
     /// Serializes calls on this account: the game rotates the session token
     /// on every response, so two calls cannot share one token.
     api_lock: Arc<tokio::sync::Mutex<()>>,
@@ -22,6 +26,7 @@ impl AccountSession {
         Self {
             account: Arc::new(Mutex::new(account)),
             session_token: Arc::new(Mutex::new(None)),
+            login_generation: Arc::new(AtomicU64::new(0)),
             api_lock: Arc::new(tokio::sync::Mutex::new(())),
             login_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
@@ -59,6 +64,14 @@ impl AccountSession {
 
     pub fn set_session_token(&self, token: Option<String>) {
         *self.session_token.lock() = token;
+    }
+
+    pub(super) fn login_generation(&self) -> u64 {
+        self.login_generation.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn record_login_success(&self) {
+        self.login_generation.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn dump_account(

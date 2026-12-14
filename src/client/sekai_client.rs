@@ -73,7 +73,7 @@ pub struct RegionHealth {
 /// did the work (then a plain retry is enough).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Sent {
-    token: Option<String>,
+    login_generation: u64,
     data_version: Option<String>,
 }
 
@@ -936,21 +936,14 @@ impl SekaiClient {
     fn update_session_token(&self, session: &AccountSession, resp: &Response) {
         if let Some(token) = resp.headers().get("x-session-token") {
             if let Ok(token_str) = token.to_str() {
-                let old_token = session.get_session_token();
                 session.set_session_token(Some(token_str.to_string()));
-                debug!(
-                    "Account #{} session token updated (old: {:?}, new: {}...)",
-                    session.user_id(),
-                    old_token.map(|s| s.chars().take(40).collect::<String>()),
-                    token_str.chars().take(40).collect::<String>()
-                );
             }
         }
     }
 
     /// Send one call on `session` under its api lock. `body` is the already
-    /// encrypted request body. Returns the response and the token / data
-    /// version it was sent with.
+    /// encrypted request body. Capture the login generation and data version
+    /// before sending, while the account is still locked.
     async fn send_api(
         &self,
         session: &AccountSession,
@@ -960,8 +953,9 @@ impl SekaiClient {
         params: Option<&HashMap<String, String>>,
     ) -> Result<(Response, Sent), AppError> {
         let _lock = session.lock_api().await;
+        let token = session.get_session_token();
         let sent = Sent {
-            token: session.get_session_token(),
+            login_generation: session.login_generation(),
             data_version: self.data_version_header(),
         };
         let user_id = session.user_id();
@@ -970,7 +964,7 @@ impl SekaiClient {
         let max_attempts = network_attempts(&method);
         let mut last_error = None;
         for attempt in 1..=max_attempts {
-            let mut req = self.build_request(method.clone(), &url, sent.token.as_deref());
+            let mut req = self.build_request(method.clone(), &url, token.as_deref());
             if path.contains("/mysekai/") {
                 req = req.header("X-User-Execute-Location", "mysekai");
             }
@@ -1210,6 +1204,7 @@ impl SekaiClient {
     pub async fn login(&self, session: &AccountSession) -> Result<LoginResponse, AppError> {
         match self.login_inner(session).await {
             Ok(resp) => {
+                session.record_login_success();
                 self.record_login_success();
                 Ok(resp)
             }
@@ -1360,9 +1355,8 @@ impl SekaiClient {
     /// Shared driver for game-API calls: send, decode, and recover from an
     /// expired session (403), a game/data update (426) or expired cookies.
     ///
-    /// Recoveries are single-flight per account and keyed on what the failed
-    /// call was sent with, so a burst of rejected calls costs one relogin per
-    /// account, not one per request. A request relogins at most once per error
+    /// Concurrent failures for one login generation share a single relogin
+    /// per account. A request logs in again at most once per error
     /// kind: meeting the same rejection right after its own successful relogin
     /// means logging in again will not help, so it gives up and closes the
     /// login gate for a while instead of looping (each loop is a login).
@@ -1381,6 +1375,7 @@ impl SekaiClient {
             let (resp, sent) = self
                 .send_api(session, method.clone(), path, body, params)
                 .await?;
+            let upstream_status = resp.status().as_u16();
             match self.handle_response_value(resp).await {
                 Ok(result) => {
                     self.login_gate.lock().reset();
@@ -1407,6 +1402,11 @@ impl SekaiClient {
             }
             if attempt < max_retries {
                 tokio::time::sleep(Duration::from_secs(1)).await;
+            } else {
+                warn!(
+                    region = self.region.as_str(),
+                    upstream_status, attempt, "Game API recovery exhausted"
+                );
             }
         }
         Err(AppError::NetworkError(
@@ -1433,9 +1433,7 @@ impl SekaiClient {
         error
     }
 
-    /// Recover from a 403 on a call sent with `sent`. Returns whether this
-    /// call logged in; `false` means another request already replaced the
-    /// token the failed call used, so a plain retry is enough.
+    /// On a 403, skip login only if another request already logged in.
     async fn recover_session(
         &self,
         session: &AccountSession,
@@ -1443,7 +1441,7 @@ impl SekaiClient {
     ) -> Result<bool, AppError> {
         let _login_guard = session.lock_login().await;
         let _api_guard = session.lock_api().await;
-        if session.get_session_token() != sent.token {
+        if session.login_generation() != sent.login_generation {
             return Ok(false);
         }
         if self.login_gate_closed() {
@@ -1482,7 +1480,7 @@ impl SekaiClient {
 
     /// Recover from a 426 on a call sent with `sent`. Returns whether this
     /// call logged in; `false` means the failed call went out with versions
-    /// or a token another request has replaced since, so a plain retry is
+    /// or a login another request has replaced since, so a plain retry is
     /// enough. That keeps a data update to about one relogin per account.
     async fn recover_upgrade(
         &self,
@@ -1493,7 +1491,7 @@ impl SekaiClient {
         let login = {
             let _api_guard = session.lock_api().await;
             if self.data_version_header() != sent.data_version
-                || session.get_session_token() != sent.token
+                || session.login_generation() != sent.login_generation
             {
                 return Ok(false);
             }
@@ -1913,12 +1911,20 @@ mod tests {
         const KEY: &str = "00112233445566778899aabbccddeeff";
         const IV: &str = "ffeeddccbbaa99887766554433221100";
 
+        #[derive(Clone, Copy, Default)]
+        enum Mode {
+            #[default]
+            Expired,
+            AlwaysUpgrade,
+            RotateOnError(StatusCode),
+        }
+
         #[derive(Default)]
         struct Mock {
             logins: AtomicU32,
             calls: AtomicU32,
-            /// 0: 403 unless the token is fresh; 1: always 426.
-            mode: u32,
+            mode: Mode,
+            version_fetches: AtomicU32,
         }
 
         fn cryptor() -> SekaiCryptor {
@@ -1945,30 +1951,39 @@ mod tests {
         }
 
         async fn thing(State(m): State<Arc<Mock>>, headers: HeaderMap) -> Response {
-            m.calls.fetch_add(1, Ordering::SeqCst);
+            let call = m.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(20)).await;
             let fresh = headers
                 .get("x-session-token")
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|t| t.starts_with("fresh-"));
             match m.mode {
-                0 if fresh => octet(
+                Mode::AlwaysUpgrade => octet(StatusCode::UPGRADE_REQUIRED, Vec::new()),
+                _ if fresh => octet(
                     StatusCode::OK,
                     cryptor().pack(&json!({"ok": true})).unwrap(),
                 ),
-                0 => octet(StatusCode::FORBIDDEN, Vec::new()),
-                _ => octet(StatusCode::UPGRADE_REQUIRED, Vec::new()),
+                Mode::Expired => octet(StatusCode::FORBIDDEN, Vec::new()),
+                Mode::RotateOnError(status) => {
+                    let mut response = octet(status, Vec::new());
+                    response.headers_mut().insert(
+                        "x-session-token",
+                        format!("rotated-{call}").parse().unwrap(),
+                    );
+                    response
+                }
             }
         }
 
-        async fn version() -> axum::Json<serde_json::Value> {
+        async fn version(State(m): State<Arc<Mock>>) -> axum::Json<serde_json::Value> {
+            m.version_fetches.fetch_add(1, Ordering::SeqCst);
             axum::Json(
                 json!({"appVersion": "9.9.9", "appHash": "h", "dataVersion": "2.0.0.1",
                               "assetVersion": "2.0.0", "assetHash": "", "cdnVersion": 0}),
             )
         }
 
-        async fn start(mode: u32) -> (String, Arc<Mock>) {
+        async fn start(mode: Mode) -> (String, Arc<Mock>) {
             let mock = Arc::new(Mock {
                 mode,
                 ..Default::default()
@@ -2024,8 +2039,44 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn rotation_on_upgrade_still_refreshes_version_and_logs_in() {
+            let (url, mock) = start(Mode::RotateOnError(StatusCode::UPGRADE_REQUIRED)).await;
+            let (client, dir) = client(&url).await;
+            client.sessions.write().push(session("1", "stale"));
+            let result = client.get_game_api("/user/{userId}/thing", None).await;
+            std::fs::remove_dir_all(dir).unwrap();
+            assert_eq!(result.unwrap().1, 200);
+            assert_eq!(mock.version_fetches.load(Ordering::SeqCst), 1);
+            assert_eq!(mock.logins.load(Ordering::SeqCst), 1);
+            assert_eq!(mock.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(client.data_version_header().as_deref(), Some("2.0.0.5"));
+        }
+
+        #[tokio::test]
+        async fn rotation_on_forbidden_still_logs_in_once() {
+            let (url, mock) = start(Mode::RotateOnError(StatusCode::FORBIDDEN)).await;
+            let (client, dir) = client(&url).await;
+            client.sessions.write().push(session("1", "stale"));
+            let result = client.get_game_api("/user/{userId}/thing", None).await;
+            std::fs::remove_dir_all(dir).unwrap();
+            assert_eq!(result.unwrap().1, 200);
+            assert_eq!(mock.version_fetches.load(Ordering::SeqCst), 0);
+            assert_eq!(mock.logins.load(Ordering::SeqCst), 1);
+            assert_eq!(mock.calls.load(Ordering::SeqCst), 2);
+        }
+
+        #[tokio::test]
         async fn concurrent_expired_sessions_relogin_once() {
-            let (url, mock) = start(0).await;
+            assert_single_relogin(Mode::Expired).await;
+        }
+
+        #[tokio::test]
+        async fn concurrent_rotating_errors_relogin_once() {
+            assert_single_relogin(Mode::RotateOnError(StatusCode::FORBIDDEN)).await;
+        }
+
+        async fn assert_single_relogin(mode: Mode) {
+            let (url, mock) = start(mode).await;
             let (client, dir) = client(&url).await;
             let client = Arc::new(client);
             client.sessions.write().push(session("1", "stale"));
@@ -2051,7 +2102,7 @@ mod tests {
 
         #[tokio::test]
         async fn futile_upgrade_recovery_closes_the_login_gate() {
-            let (url, mock) = start(1).await;
+            let (url, mock) = start(Mode::AlwaysUpgrade).await;
             let (client, dir) = client(&url).await;
             client.sessions.write().push(session("1", "fresh-x"));
             let first = client.get_game_api("/user/{userId}/thing", None).await;
